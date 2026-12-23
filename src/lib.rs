@@ -13,7 +13,7 @@ const DEFAULT_BUF_SIZE: usize = 8 * 1024 * 1024;
 pub struct Agent {
     remote_op: Operator,
     sender: tokio::sync::mpsc::Sender<String>,
-    tasks: tokio::task::JoinSet<()>,
+    tasks: tokio::task::JoinSet<std::io::Result<()>>,
     root: PathBuf,
 }
 
@@ -36,7 +36,7 @@ impl Agent {
         debug!("transfer request received");
         let request: Request = serde_json::from_str(request).context("invalid request")?;
         match request {
-            Request::Init => self.init().await,
+            Request::Init => self.init().await?,
             Request::Upload { oid, path, size } => self.upload(oid, path, size).await,
             Request::Download { oid, size } => self.download(oid, size).await,
             Request::Terminate => self.terminate().await?,
@@ -44,8 +44,8 @@ impl Agent {
         Ok(())
     }
 
-    async fn init(&mut self) {
-        send_response(&self.sender, InitResponse::new().json()).await;
+    async fn init(&mut self) -> std::io::Result<()> {
+        send_response(&self.sender, InitResponse::new().json()).await
     }
 
     async fn upload(&mut self, oid: String, path: String, expected_size: Option<u64>) {
@@ -94,7 +94,7 @@ impl Agent {
                             &sender,
                             ProgressResponse::new(oid.clone(), bytes, n as u64).json(),
                         )
-                        .await;
+                        .await?;
                     }
                     anyhow::ensure!(
                         bytes == size && format!("{:x}", digest.finalize()) == oid,
@@ -113,7 +113,7 @@ impl Agent {
                 Ok(None)
             }
             .await;
-            send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await;
+            send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await
         });
     }
     async fn download(&mut self, oid: String, expected_size: Option<u64>) {
@@ -121,7 +121,7 @@ impl Agent {
         let sender = self.sender.clone();
         let temp_dir = self.root.clone();
         self.tasks.spawn(async move {
-            let status: Result<Option<String>> = async {
+            let status: Result<Option<PathBuf>> = async {
                 anyhow::ensure!(
                     oid.len() == 64
                         && oid
@@ -171,16 +171,26 @@ impl Agent {
                     "object checksum mismatch"
                 );
                 let (_, path) = temp.keep().map_err(|e| e.error)?;
-                Ok(Some(path.to_string_lossy().into()))
+                Ok(Some(path))
             }
             .await;
-            send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await;
+            let cleanup = status.as_ref().ok().and_then(|p| p.clone());
+            let reply = status.map(|p| p.map(|path| path.to_string_lossy().into_owned()));
+            let result = send_response(&sender, TransferResponse::new(oid, reply.map_err(public_transfer_error)).json()).await;
+            // A closed channel cannot deliver a staging path to Git LFS.
+            // Reclaim only the exact temporary path owned by this transfer.
+            if result.is_err() {
+                if let Some(path) = cleanup {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+            }
+            result
         });
     }
     async fn terminate(&mut self) -> Result<()> {
         let mut failed = false;
         while let Some(result) = self.tasks.join_next().await {
-            if result.is_err() {
+            if !matches!(result, Ok(Ok(()))) {
                 failed = true;
             }
         }
@@ -247,9 +257,10 @@ async fn verify_remote(op: &Operator, oid: &str, size: u64) -> Result<()> {
     );
     Ok(())
 }
-async fn send_response(sender: &tokio::sync::mpsc::Sender<String>, msg: String) {
+async fn send_response(sender: &tokio::sync::mpsc::Sender<String>, msg: String) -> std::io::Result<()> {
+    sender.send(msg).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "transfer reply channel closed"))?;
     debug!("transfer response sent");
-    sender.send(msg).await.unwrap();
+    Ok(())
 }
 
 async fn copy_with_progress<R, W>(
@@ -276,7 +287,7 @@ where
             progress_sender,
             ProgressResponse::new(oid.into(), bytes_so_far, bytes_since_last as u64).json(),
         )
-        .await;
+        .await?;
     }
 
     Ok(bytes_so_far)
@@ -494,11 +505,55 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let witness = Arc::clone(&finished);
         agent.tasks.spawn(async { panic!("generated worker failure"); });
-        agent.tasks.spawn(async move { witness.store(true, Ordering::SeqCst); });
+        agent.tasks.spawn(async move { witness.store(true, Ordering::SeqCst); Ok(()) });
         let result = agent.process(r#"{"event":"terminate"}"#).await;
         assert_eq!(result.unwrap_err().to_string(), "one or more transfer workers failed before completion");
         assert!(finished.load(Ordering::SeqCst));
         assert!(agent.tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disconnected_output_drops_staging_and_reports_worker_failure() {
+        use sha2::{Digest, Sha256};
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut agent, output) = agent_with_buf();
+        agent.root = tempdir.path().join("staging");
+        agent.remote_op.write(&oid, "test").await.unwrap();
+        drop(output);
+        assert!(agent.process(r#"{"event":"init"}"#).await.is_err());
+        agent.process(&serde_json::json!({"event":"download","oid":oid,"size":4}).to_string()).await.unwrap();
+        assert!(agent.process(r#"{"event":"terminate"}"#).await.is_err());
+        assert_eq!(std::fs::read_dir(&agent.root).unwrap().count(), 0);
+        assert_eq!(agent.remote_op.read(&oid).await.unwrap().to_bytes(), b"test".as_slice());
+    }
+
+    #[tokio::test]
+    async fn disconnected_output_never_keeps_empty_download_path() {
+        use sha2::{Digest, Sha256};
+        let oid = format!("{:x}", Sha256::digest(b""));
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut agent, output) = agent_with_buf();
+        agent.root = tempdir.path().join("staging");
+        agent.remote_op.write(&oid, Vec::<u8>::new()).await.unwrap();
+        drop(output);
+        agent.process(&serde_json::json!({"event":"download","oid":oid,"size":0}).to_string()).await.unwrap();
+        assert!(agent.process(r#"{"event":"terminate"}"#).await.is_err());
+        assert_eq!(std::fs::read_dir(&agent.root).unwrap().count(), 0);
+        assert_eq!(agent.remote_op.stat(&oid).await.unwrap().content_length(), 0);
+    }
+
+    #[tokio::test]
+    async fn disconnected_output_aborts_unfinished_upload() {
+        use sha2::{Digest, Sha256};
+        let (mut agent, output) = agent_with_buf();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"test").unwrap();
+        let oid=format!("{:x}", Sha256::digest(b"test"));
+        drop(output);
+        agent.process(&serde_json::json!({"event":"upload","oid":oid,"size":4,"path":file.path()}).to_string()).await.unwrap();
+        assert!(agent.process(r#"{"event":"terminate"}"#).await.is_err());
+        assert_eq!(agent.remote_op.stat(&oid).await.unwrap_err().kind(), opendal::ErrorKind::NotFound);
     }
 
     #[tokio::test]
