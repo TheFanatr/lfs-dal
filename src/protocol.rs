@@ -8,9 +8,9 @@ pub enum Request {
     #[serde(rename = "terminate")]
     Terminate,
     #[serde(rename = "download")]
-    Download { oid: String },
+    Download { oid: String, size: Option<u64> },
     #[serde(rename = "upload")]
-    Upload { oid: String, path: String },
+    Upload { oid: String, path: String, size: Option<u64> },
 }
 
 impl TryFrom<&str> for Request {

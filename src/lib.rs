@@ -37,8 +37,8 @@ impl Agent {
         let request: Request = serde_json::from_str(request).context("invalid request")?;
         match request {
             Request::Init => self.init().await,
-            Request::Upload { oid, path } => self.upload(oid, path).await,
-            Request::Download { oid } => self.download(oid).await,
+            Request::Upload { oid, path, size } => self.upload(oid, path, size).await,
+            Request::Download { oid, size } => self.download(oid, size).await,
             Request::Terminate => self.terminate().await,
         };
         Ok(())
@@ -48,18 +48,20 @@ impl Agent {
         send_response(&self.sender, InitResponse::new().json()).await;
     }
 
-    async fn upload(&mut self, oid: String, path: String) {
+    async fn upload(&mut self, oid: String, path: String, expected_size: Option<u64>) {
         let remote_op = self.remote_op.clone();
         let sender = self.sender.clone();
         self.tasks.spawn(async move {
             let status: Result<Option<String>> = async {
                 validate_oid(&oid)?;
+                let expected_size = expected_size.context("missing object size")?;
                 use futures_util::io::AsyncSeekExt;
                 use sha2::{Digest, Sha256};
 
                 let mut reader =
                     tokio::io::BufReader::new(tokio::fs::File::open(path).await?).compat();
                 let (size, actual) = hash_reader(&mut reader).await?;
+                anyhow::ensure!(size == expected_size, "local object size differs from LFS request");
                 anyhow::ensure!(actual == oid, "local object checksum mismatch");
                 match remote_op.stat(&oid).await {
                     Ok(meta) => {
@@ -114,7 +116,7 @@ impl Agent {
             send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await;
         });
     }
-    async fn download(&mut self, oid: String) {
+    async fn download(&mut self, oid: String, expected_size: Option<u64>) {
         let remote_op = self.remote_op.clone();
         let sender = self.sender.clone();
         let temp_dir = self.root.clone();
@@ -127,11 +129,13 @@ impl Agent {
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                     "invalid object identity"
                 );
+                let expected_size = expected_size.context("missing object size")?;
+                let meta = remote_op.stat(&oid).await?;
+                anyhow::ensure!(meta.content_length() == expected_size, "remote object size differs from LFS request");
                 tokio::fs::create_dir_all(&temp_dir).await?;
                 let temp = tempfile::Builder::new()
                     .prefix("lfs-dal-")
                     .tempfile_in(&temp_dir)?;
-                let meta = remote_op.stat(&oid).await?;
                 let mut reader = remote_op
                     .reader_with(&oid)
                     .chunk(DEFAULT_BUF_SIZE)
@@ -184,7 +188,8 @@ fn public_transfer_error(error: anyhow::Error) -> String {
     }
     let message=error.to_string();
     match message.as_str() {
-        "invalid object identity" | "local object checksum mismatch"
+        "invalid object identity" | "missing object size" | "local object size differs from LFS request"
+        | "remote object size differs from LFS request" | "local object checksum mismatch"
         | "existing object size mismatch" | "local object changed during transfer"
         | "object size mismatch" | "object checksum mismatch"
         | "remote object size mismatch" | "remote object checksum mismatch" => message,
@@ -313,7 +318,7 @@ mod tests {
         file.write_all(b"test").unwrap();
         let oid = format!("{:x}", Sha256::digest(b"test"));
         let request =
-            serde_json::json!({"event":"upload","oid":oid,"path":file.path()}).to_string();
+            serde_json::json!({"event":"upload","oid":oid,"size":4,"path":file.path()}).to_string();
         agent.process(&request).await.unwrap();
         let progress: serde_json::Value =
             serde_json::from_str(&output.recv().await.unwrap()).unwrap();
@@ -345,7 +350,7 @@ mod tests {
         let oid = format!("{:x}", Sha256::digest(b"test"));
         agent
             .process(
-                &serde_json::json!({"event":"upload","oid":oid,"path":file.path()}).to_string(),
+                &serde_json::json!({"event":"upload","oid":oid,"size":4,"path":file.path()}).to_string(),
             )
             .await
             .unwrap();
@@ -368,7 +373,7 @@ mod tests {
         agent.remote_op.write(&oid, "bad!").await.unwrap();
         agent
             .process(
-                &serde_json::json!({"event":"upload","oid":oid,"path":file.path()}).to_string(),
+                &serde_json::json!({"event":"upload","oid":oid,"size":4,"path":file.path()}).to_string(),
             )
             .await
             .unwrap();
@@ -389,7 +394,7 @@ mod tests {
         agent.root = tempdir.path().join(".git/lfs/tmp");
         agent.remote_op.write(&oid, "test").await.unwrap();
         agent
-            .process(&serde_json::json!({"event":"download","oid":oid}).to_string())
+            .process(&serde_json::json!({"event":"download","oid":oid,"size":4}).to_string())
             .await
             .unwrap();
         let progress: serde_json::Value =
@@ -414,7 +419,7 @@ mod tests {
         agent.root = tempdir.path().join(".git/lfs/tmp");
         agent.remote_op.write(&oid, "badd").await.unwrap();
         agent
-            .process(&serde_json::json!({"event":"download","oid":oid}).to_string())
+            .process(&serde_json::json!({"event":"download","oid":oid,"size":4}).to_string())
             .await
             .unwrap();
         let _: serde_json::Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
@@ -430,6 +435,51 @@ mod tests {
             0
         );
     }
+    #[tokio::test]
+    async fn upload_size_disagreement_does_not_publish_object() {
+        use sha2::{Digest, Sha256};
+        let (mut agent, mut output) = agent_with_buf();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"test").unwrap();
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let request = serde_json::json!({"event":"upload","oid":oid,"size":5,"path":file.path()});
+        agent.process(&request.to_string()).await.unwrap();
+        let result: serde_json::Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert_eq!(result["event"], "complete");
+        assert_eq!(result["error"]["message"], "local object size differs from LFS request");
+        assert_eq!(agent.remote_op.stat(&oid).await.unwrap_err().kind(), opendal::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn download_size_disagreement_never_stages_file() {
+        use sha2::{Digest, Sha256};
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut agent, mut output) = agent_with_buf();
+        agent.root = tempdir.path().join("staging");
+        agent.remote_op.write(&oid, "test").await.unwrap();
+        let request = serde_json::json!({"event":"download","oid":oid,"size":5});
+        agent.process(&request.to_string()).await.unwrap();
+        let result: serde_json::Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert_eq!(result["event"], "complete");
+        assert_eq!(result["error"]["message"], "remote object size differs from LFS request");
+        assert!(result.get("path").is_none());
+        assert!(!agent.root.exists());
+    }
+
+    #[tokio::test]
+    async fn missing_size_is_an_item_error_not_a_process_error() {
+        use sha2::{Digest, Sha256};
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let (mut agent, mut output) = agent_with_buf();
+        let request = serde_json::json!({"event":"download","oid":oid});
+        agent.process(&request.to_string()).await.unwrap();
+        let result: serde_json::Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert_eq!(result["error"]["message"], "missing object size");
+        agent.process(r#"{"event":"init"}"#).await.unwrap();
+        assert_eq!(output.recv().await.unwrap(), "{}");
+    }
+
     #[tokio::test]
     async fn terminate() {
         let (mut agent, _) = agent_with_buf();
