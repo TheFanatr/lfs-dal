@@ -22,19 +22,17 @@ Build this checkout with `cargo build --release --locked` and test with `cargo t
 
 ## Installation
 
-Download the released binary or build from source.
+To use the reliability fixes in this fork, build the reviewed fork checkout, not an upstream registry or tap package:
 
 ```bash
-# build from source
-$ cargo install lfs-dal
+cargo build --release --locked
 ```
 
-Or install from homebrew.
+The executable is `target/release/lfs-dal` on macOS/Linux, or `target/release/lfs-dal.exe` on Windows. Configure Git LFS's custom transfer agent with the **absolute path to this exact executable**, as shown under Usage. The checkout and executable can remain outside the repository whose LFS objects you transfer.
 
-```bash
-$ brew tap regen100/lfs-dal
-$ brew install lfs-dal
-```
+For a reproducible installation or restore receipt, record the source commit and SHA-256 of the executable actually configured by Git LFS. For example, use `git rev-parse HEAD` in the fork checkout and your platform's SHA-256 file checksum tool. The displayed package version alone does not establish that the fork's changes are present.
+
+The upstream project also offers `cargo install lfs-dal` and the `regen100/lfs-dal` Homebrew tap. These select upstream packages, which may not contain the fixes described here; use them only if you intentionally want the upstream version.
 
 ## Usage
 

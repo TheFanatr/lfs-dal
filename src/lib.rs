@@ -92,7 +92,7 @@ impl Agent {
                         bytes += n as u64;
                         send_response(
                             &sender,
-                            ProgressResponse::new(oid.clone(), bytes as usize, n).json(),
+                            ProgressResponse::new(oid.clone(), bytes, n as u64).json(),
                         )
                         .await;
                     }
@@ -250,12 +250,12 @@ async fn copy_with_progress<R, W>(
     oid: &str,
     mut reader: R,
     mut writer: W,
-) -> tokio::io::Result<usize>
+) -> tokio::io::Result<u64>
 where
     R: AsyncReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
 {
-    let mut bytes_so_far: usize = 0;
+    let mut bytes_so_far: u64 = 0;
     let mut buf = vec![0; DEFAULT_BUF_SIZE];
 
     loop {
@@ -264,10 +264,10 @@ where
             break;
         }
         writer.write_all(&buf[..bytes_since_last]).await?;
-        bytes_so_far += bytes_since_last;
+        bytes_so_far += bytes_since_last as u64;
         send_response(
             progress_sender,
-            ProgressResponse::new(oid.into(), bytes_so_far, bytes_since_last).json(),
+            ProgressResponse::new(oid.into(), bytes_so_far, bytes_since_last as u64).json(),
         )
         .await;
     }

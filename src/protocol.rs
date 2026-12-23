@@ -46,13 +46,13 @@ pub struct ProgressResponse {
     event: String,
     oid: String,
     #[serde(rename = "bytesSoFar")]
-    bytes_so_far: usize,
+    bytes_so_far: u64,
     #[serde(rename = "bytesSinceLast")]
-    bytes_since_last: usize,
+    bytes_since_last: u64,
 }
 
 impl ProgressResponse {
-    pub fn new(oid: String, bytes_so_far: usize, bytes_since_last: usize) -> Self {
+    pub fn new(oid: String, bytes_so_far: u64, bytes_since_last: u64) -> Self {
         Self {
             event: String::from("progress"),
             oid,
@@ -107,3 +107,18 @@ pub trait Response: Serialize {
 impl Response for InitResponse {}
 impl Response for ProgressResponse {}
 impl Response for TransferResponse {}
+
+#[cfg(test)]
+mod progress_width_tests {
+    use super::*;
+
+    #[test]
+    fn progress_uses_full_width_lfs_sizes() {
+        let total = 5u64 * 1024 * 1024 * 1024 * 1024;
+        let json: serde_json::Value =
+            serde_json::from_str(&ProgressResponse::new("fixture".into(),
+                total, 8 * 1024 * 1024).json()).unwrap();
+        assert_eq!(json["bytesSoFar"].as_u64(), Some(total));
+        assert_eq!(json["bytesSinceLast"].as_u64(), Some(8 * 1024 * 1024));
+    }
+}
