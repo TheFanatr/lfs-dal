@@ -2,6 +2,9 @@
 
 A custom transfer agent for Git LFS powered by OpenDAL.
 
+> [!IMPORTANT]
+> **Google Drive large-object support is a release blocker.** The current pinned OpenDAL 0.47.3 Google Drive writer rejects new objects larger than 8 MiB. This is not a general Git LFS size limit, and other backends are unaffected by this guard. The priority is to migrate to resumable Drive uploads with bounded memory, preserve size and SHA-256 verification, handle failed transfers correctly, and verify a generated multi-chunk Drive upload followed by an independent restore. Until that is verified, do not rely on this build to archive large Drive-backed objects or reclaim their originals.
+
 ## Overview
 
 * Git LFS can switch the storage backend by [custom transfer agents][custom-transfer].
