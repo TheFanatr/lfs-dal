@@ -76,6 +76,15 @@ impl Agent {
                     Err(e) => return Err(e.into()),
                 }
 
+                // OpenDAL 0.47.3 Drive uses a one-shot writer. Do not start a
+                // new object upload that requires a second underlying chunk.
+                let info = remote_op.info();
+                anyhow::ensure!(
+                    info.scheme() != opendal::Scheme::Gdrive
+                        || info.full_capability().write_can_multi
+                        || size <= DEFAULT_BUF_SIZE as u64,
+                    "Google Drive backend does not support new uploads larger than 8 MiB"
+                );
                 reader.seek(std::io::SeekFrom::Start(0)).await?;
                 let mut writer = remote_op.writer_with(&oid).chunk(DEFAULT_BUF_SIZE).await?;
                 let transfer: Result<()> = async {
@@ -209,7 +218,8 @@ fn public_transfer_error(error: anyhow::Error) -> String {
         | "remote object size differs from LFS request" | "local object checksum mismatch"
         | "existing object size mismatch" | "local object changed during transfer"
         | "object size mismatch" | "object checksum mismatch"
-        | "remote object size mismatch" | "remote object checksum mismatch" => message,
+        | "remote object size mismatch" | "remote object checksum mismatch"
+        | "Google Drive backend does not support new uploads larger than 8 MiB" => message,
         _ => "transfer failed; check local file access and authorized storage configuration".into(),
     }
 }

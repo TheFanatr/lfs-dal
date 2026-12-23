@@ -84,6 +84,8 @@ $ aws2-wrap git lfs pull
 
 ## Google Drive configuration
 
+**Current pinned backend limitation:** OpenDAL 0.47.3 uses a one-shot Google Drive writer. With this fork's 8 MiB transfer chunks, a new Drive object larger than 8 MiB is rejected before creating a writer; it is not buffered into memory or silently treated as successful. Existing objects still require complete checksum verification. Other backends retain their own capabilities. A local-filesystem multi-chunk test does not establish Drive resumability; do not reclaim source data on this evidence. A future OpenDAL upgrade and a separately authorized multi-chunk Drive upload and independent restore are needed before using this path for larger artifacts.
+
 
 1. Create or select a Google Cloud project owned by your organization or yourself. Enable the **Google Drive API**.
 2. In **Google Auth platform**, configure Branding, Audience, and Data Access. Choose the permitted audience and add test users if required by the project's configuration.
