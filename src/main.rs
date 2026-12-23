@@ -60,13 +60,18 @@ async fn run() -> Result<()> {
     let output = tokio::spawn(async move { drain_output(&mut rx, io::stdout()).await });
 
     let mut lines = io::BufReader::new(io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        agent.process(&line).await?;
-    }
-    // Git LFS closes stdin after terminate. Release the final sender and
-    // join the output task so queued complete replies are flushed before exit.
+    let input_result: Result<()> = async {
+        while let Some(line) = lines.next_line().await? {
+            agent.process(&line).await?;
+        }
+        Ok(())
+    }.await;
+    // Even if a transfer worker failed, release the final sender and drain
+    // queued replies for the other workers before returning the failure.
     drop(agent);
-    output.await??;
+    let output_result = output.await?;
+    input_result?;
+    output_result?;
     Ok(())
 }
 

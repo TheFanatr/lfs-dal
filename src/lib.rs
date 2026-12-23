@@ -39,7 +39,7 @@ impl Agent {
             Request::Init => self.init().await,
             Request::Upload { oid, path, size } => self.upload(oid, path, size).await,
             Request::Download { oid, size } => self.download(oid, size).await,
-            Request::Terminate => self.terminate().await,
+            Request::Terminate => self.terminate().await?,
         };
         Ok(())
     }
@@ -177,8 +177,15 @@ impl Agent {
             send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await;
         });
     }
-    async fn terminate(&mut self) {
-        while self.tasks.join_next().await.is_some() {}
+    async fn terminate(&mut self) -> Result<()> {
+        let mut failed = false;
+        while let Some(result) = self.tasks.join_next().await {
+            if result.is_err() {
+                failed = true;
+            }
+        }
+        anyhow::ensure!(!failed, "one or more transfer workers failed before completion");
+        Ok(())
     }
 }
 
@@ -478,6 +485,20 @@ mod tests {
         assert_eq!(result["error"]["message"], "missing object size");
         agent.process(r#"{"event":"init"}"#).await.unwrap();
         assert_eq!(output.recv().await.unwrap(), "{}");
+    }
+
+    #[tokio::test]
+    async fn terminate_reports_failed_worker_after_joining_remaining_workers() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let (mut agent, _output) = agent_with_buf();
+        let finished = Arc::new(AtomicBool::new(false));
+        let witness = Arc::clone(&finished);
+        agent.tasks.spawn(async { panic!("generated worker failure"); });
+        agent.tasks.spawn(async move { witness.store(true, Ordering::SeqCst); });
+        let result = agent.process(r#"{"event":"terminate"}"#).await;
+        assert_eq!(result.unwrap_err().to_string(), "one or more transfer workers failed before completion");
+        assert!(finished.load(Ordering::SeqCst));
+        assert!(agent.tasks.is_empty());
     }
 
     #[tokio::test]
