@@ -57,22 +57,55 @@ async fn run() -> Result<()> {
     // setup agent
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
     let mut agent = Agent::new(remote_op, tx).with_staging_dir(staging_dir);
-    tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            let mut stdout = io::stdout();
-            stdout
-                .write_all(format!("{}\n", msg).as_bytes())
-                .await
-                .unwrap();
-            stdout.flush().await.unwrap();
-        }
-    });
+    let output = tokio::spawn(async move { drain_output(&mut rx, io::stdout()).await });
 
     let mut lines = io::BufReader::new(io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         agent.process(&line).await?;
     }
+    // Git LFS closes stdin after terminate. Release the final sender and
+    // join the output task so queued complete replies are flushed before exit.
+    drop(agent);
+    output.await??;
     Ok(())
+}
+
+async fn drain_output<W: AsyncWriteExt + Unpin>(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    mut output: W,
+) -> io::Result<()> {
+    while let Some(msg) = rx.recv().await {
+        output.write_all(msg.as_bytes()).await?;
+        output.write_all(b"\n").await?;
+        output.flush().await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drains_queued_replies_after_final_sender_closes() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.send("first".into()).await.unwrap();
+        tx.send("complete".into()).await.unwrap();
+        drop(tx);
+        let mut bytes = Vec::new();
+        drain_output(&mut rx, &mut bytes).await.unwrap();
+        assert_eq!(bytes, b"first\ncomplete\n");
+    }
+
+    #[tokio::test]
+    async fn failed_output_is_not_reported_as_success() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        tx.send("complete".into()).await.unwrap();
+        drop(tx);
+        let (writer, reader) = tokio::io::duplex(64);
+        drop(reader);
+        assert!(drain_output(&mut rx, writer).await.is_err());
+    }
 }
 
 #[tokio::main]
