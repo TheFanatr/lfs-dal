@@ -23,12 +23,17 @@ impl Agent {
             remote_op,
             sender,
             tasks: tokio::task::JoinSet::new(),
-            root: PathBuf::from(""),
+            root: PathBuf::from(".git/lfs/tmp"),
         }
     }
 
+    pub fn with_staging_dir(mut self, dir: PathBuf) -> Self {
+        self.root = dir;
+        self
+    }
+
     pub async fn process(&mut self, request: &str) -> Result<()> {
-        debug!("request: {}", request);
+        debug!("transfer request received");
         let request: Request = serde_json::from_str(request).context("invalid request")?;
         match request {
             Request::Init => self.init().await,
@@ -48,29 +53,84 @@ impl Agent {
         let sender = self.sender.clone();
         self.tasks.spawn(async move {
             let status: Result<Option<String>> = async {
+                validate_oid(&oid)?;
+                use futures_util::io::AsyncSeekExt;
+                use sha2::{Digest, Sha256};
+
                 let mut reader =
                     tokio::io::BufReader::new(tokio::fs::File::open(path).await?).compat();
-                let mut writer = remote_op
-                    .writer_with(&oid)
-                    .chunk(DEFAULT_BUF_SIZE)
-                    .await?
-                    .into_futures_async_write();
-                copy_with_progress(&sender, &oid, &mut reader, &mut writer).await?;
+                let (size, actual) = hash_reader(&mut reader).await?;
+                anyhow::ensure!(actual == oid, "local object checksum mismatch");
+                match remote_op.stat(&oid).await {
+                    Ok(meta) => {
+                        anyhow::ensure!(
+                            meta.content_length() == size,
+                            "existing object size mismatch"
+                        );
+                        verify_remote(&remote_op, &oid, size).await?;
+                        return Ok(None);
+                    }
+                    Err(e) if e.kind() == opendal::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+
+                reader.seek(std::io::SeekFrom::Start(0)).await?;
+                let mut writer = remote_op.writer_with(&oid).chunk(DEFAULT_BUF_SIZE).await?;
+                let transfer: Result<()> = async {
+                    let mut digest = Sha256::new();
+                    let mut bytes = 0u64;
+                    let mut buf = vec![0u8; DEFAULT_BUF_SIZE];
+                    loop {
+                        let n = reader.read(&mut buf).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        digest.update(&buf[..n]);
+                        writer.write(buf[..n].to_vec()).await?;
+                        bytes += n as u64;
+                        send_response(
+                            &sender,
+                            ProgressResponse::new(oid.clone(), bytes as usize, n).json(),
+                        )
+                        .await;
+                    }
+                    anyhow::ensure!(
+                        bytes == size && format!("{:x}", digest.finalize()) == oid,
+                        "local object changed during transfer"
+                    );
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = transfer {
+                    let _ = writer.abort().await;
+                    return Err(e);
+                }
                 writer.close().await?;
+                // Report success only after the selected storage object reads back correctly.
+                verify_remote(&remote_op, &oid, size).await?;
                 Ok(None)
             }
             .await;
-            send_response(&sender, TransferResponse::new(oid, status).json()).await;
+            send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await;
         });
     }
-
     async fn download(&mut self, oid: String) {
         let remote_op = self.remote_op.clone();
         let sender = self.sender.clone();
-        let path = self.root.join(lfs_object_path(&oid));
+        let temp_dir = self.root.clone();
         self.tasks.spawn(async move {
             let status: Result<Option<String>> = async {
-                tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+                anyhow::ensure!(
+                    oid.len() == 64
+                        && oid
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                    "invalid object identity"
+                );
+                tokio::fs::create_dir_all(&temp_dir).await?;
+                let temp = tempfile::Builder::new()
+                    .prefix("lfs-dal-")
+                    .tempfile_in(&temp_dir)?;
                 let meta = remote_op.stat(&oid).await?;
                 let mut reader = remote_op
                     .reader_with(&oid)
@@ -79,23 +139,104 @@ impl Agent {
                     .into_futures_async_read(0..meta.content_length())
                     .await?;
                 let mut writer =
-                    tokio::io::BufWriter::new(tokio::fs::File::create(&path).await?).compat_write();
+                    tokio::io::BufWriter::new(tokio::fs::File::from_std(temp.reopen()?))
+                        .compat_write();
                 copy_with_progress(&sender, &oid, &mut reader, &mut writer).await?;
                 writer.close().await?;
+                drop(writer);
+
+                // Validate staged bytes before returning a path to Git LFS.
+                // Never populate its final object cache directly.
+                use sha2::{Digest, Sha256};
+                let mut staged = tokio::fs::File::from_std(temp.reopen()?).compat();
+                let mut digest = Sha256::new();
+                let mut bytes = 0u64;
+                let mut buf = vec![0u8; DEFAULT_BUF_SIZE];
+                loop {
+                    let n = staged.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes += n as u64;
+                    digest.update(&buf[..n]);
+                }
+                drop(staged);
+                anyhow::ensure!(bytes == meta.content_length(), "object size mismatch");
+                anyhow::ensure!(
+                    format!("{:x}", digest.finalize()) == oid,
+                    "object checksum mismatch"
+                );
+                let (_, path) = temp.keep().map_err(|e| e.error)?;
                 Ok(Some(path.to_string_lossy().into()))
             }
             .await;
-            send_response(&sender, TransferResponse::new(oid, status).json()).await;
+            send_response(&sender, TransferResponse::new(oid, status.map_err(public_transfer_error)).json()).await;
         });
     }
-
     async fn terminate(&mut self) {
         while self.tasks.join_next().await.is_some() {}
     }
 }
 
+fn public_transfer_error(error: anyhow::Error) -> String {
+    if let Some(e) = error.downcast_ref::<opendal::Error>() {
+        return format!("storage operation failed ({:?})", e.kind());
+    }
+    let message=error.to_string();
+    match message.as_str() {
+        "invalid object identity" | "local object checksum mismatch"
+        | "existing object size mismatch" | "local object changed during transfer"
+        | "object size mismatch" | "object checksum mismatch"
+        | "remote object size mismatch" | "remote object checksum mismatch" => message,
+        _ => "transfer failed; check local file access and authorized storage configuration".into(),
+    }
+}
+
+fn validate_oid(oid: &str) -> Result<()> {
+    anyhow::ensure!(
+        oid.len() == 64
+            && oid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid object identity"
+    );
+    Ok(())
+}
+
+async fn hash_reader<R: AsyncReadExt + Unpin>(mut reader: R) -> Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let mut bytes = 0u64;
+    let mut digest = Sha256::new();
+    let mut buf = vec![0u8; DEFAULT_BUF_SIZE];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        bytes += n as u64;
+        digest.update(&buf[..n]);
+    }
+    Ok((bytes, format!("{:x}", digest.finalize())))
+}
+
+async fn verify_remote(op: &Operator, oid: &str, size: u64) -> Result<()> {
+    let meta = op.stat(oid).await?;
+    anyhow::ensure!(meta.content_length() == size, "remote object size mismatch");
+    let reader = op
+        .reader_with(oid)
+        .chunk(DEFAULT_BUF_SIZE)
+        .await?
+        .into_futures_async_read(0..size)
+        .await?;
+    let (actual_size, actual_oid) = hash_reader(reader).await?;
+    anyhow::ensure!(
+        actual_size == size && actual_oid == oid,
+        "remote object checksum mismatch"
+    );
+    Ok(())
+}
 async fn send_response(sender: &tokio::sync::mpsc::Sender<String>, msg: String) {
-    debug!("response: {}", &msg);
+    debug!("transfer response sent");
     sender.send(msg).await.unwrap();
 }
 
@@ -129,13 +270,6 @@ where
     Ok(bytes_so_far)
 }
 
-fn lfs_object_path(oid: &str) -> PathBuf {
-    PathBuf::from(".git/lfs/objects")
-        .join(&oid[0..2])
-        .join(&oid[2..4])
-        .join(oid)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +286,17 @@ mod tests {
         (agent, rx)
     }
 
+    #[test]
+    fn arbitrary_error_details_are_not_exposed() {
+        let sentinel = "generated-sensitive-error-detail";
+        let message = public_transfer_error(anyhow::anyhow!("{}", sentinel));
+        assert!(!message.contains(sentinel));
+        assert_eq!(
+            public_transfer_error(anyhow::anyhow!("remote object checksum mismatch")),
+            "remote object checksum mismatch"
+        );
+    }
+
     #[tokio::test]
     async fn init() {
         let (mut agent, mut output) = agent_with_buf();
@@ -162,71 +307,129 @@ mod tests {
 
     #[tokio::test]
     async fn upload() {
+        use sha2::{Digest, Sha256};
         let (mut agent, mut output) = agent_with_buf();
         let mut file = NamedTempFile::new().unwrap();
-        file.write_all("test".as_bytes()).unwrap();
-        agent
-            .process(
-                &serde_json::json!({
-                    "event": "upload",
-                    "oid": "aabbcc",
-                    "path": file.path(),
-                })
-                .to_string(),
-            )
-            .await
-            .unwrap();
+        file.write_all(b"test").unwrap();
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let request =
+            serde_json::json!({"event":"upload","oid":oid,"path":file.path()}).to_string();
+        agent.process(&request).await.unwrap();
+        let progress: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert_eq!(progress["event"], "progress");
+        let complete: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert!(complete.get("error").is_none());
         assert_eq!(
-            output.recv().await.unwrap(),
-            r#"{"event":"progress","oid":"aabbcc","bytesSoFar":4,"bytesSinceLast":4}"#
+            agent.remote_op.read(&oid).await.unwrap().to_bytes(),
+            b"test".as_slice()
         );
+        // A second upload verifies the existing immutable object without rewriting.
+        agent.process(&request).await.unwrap();
+        let duplicate: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert!(duplicate.get("error").is_none());
         assert_eq!(
-            output.recv().await.unwrap(),
-            r#"{"event":"complete","oid":"aabbcc"}"#
-        );
-        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
-        assert_eq!(
-            agent.remote_op.read("aabbcc").await.unwrap().to_bytes(),
-            "test".as_bytes()
+            agent.remote_op.read(&oid).await.unwrap().to_bytes(),
+            b"test".as_slice()
         );
     }
 
     #[tokio::test]
-    async fn download() {
-        let tempdir = tempfile::tempdir().unwrap();
+    async fn upload_wrong_source_rejected_without_remote_object() {
+        use sha2::{Digest, Sha256};
         let (mut agent, mut output) = agent_with_buf();
-        agent.root = tempdir.path().into();
-        agent.remote_op.write("aabbcc", "test").await.unwrap();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"bad!").unwrap();
+        let oid = format!("{:x}", Sha256::digest(b"test"));
         agent
-            .process(r#"{"event":"download","oid":"aabbcc"}"#)
+            .process(
+                &serde_json::json!({"event":"upload","oid":oid,"path":file.path()}).to_string(),
+            )
             .await
             .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert!(result.get("error").is_some());
         assert_eq!(
-            output.recv().await.unwrap(),
-            r#"{"event":"progress","oid":"aabbcc","bytesSoFar":4,"bytesSinceLast":4}"#
-        );
-        let file_name = tempdir
-            .path()
-            .join(".git/lfs/objects")
-            .join("aa")
-            .join("bb")
-            .join("aabbcc");
-        assert_eq!(
-            output.recv().await.unwrap(),
-            serde_json::json!({
-                "event": "complete",
-                "oid": "aabbcc",
-                "path": file_name,
-            })
-            .to_string()
-        );
-        assert_eq!(output.try_recv(), Err(TryRecvError::Empty));
-        assert_eq!(
-            std::fs::read_to_string(file_name).unwrap(),
-            "test".to_string()
+            agent.remote_op.stat(&oid).await.unwrap_err().kind(),
+            opendal::ErrorKind::NotFound
         );
     }
 
+    #[tokio::test]
+    async fn upload_existing_wrong_bytes_not_overwritten() {
+        use sha2::{Digest, Sha256};
+        let (mut agent, mut output) = agent_with_buf();
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(b"test").unwrap();
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        agent.remote_op.write(&oid, "bad!").await.unwrap();
+        agent
+            .process(
+                &serde_json::json!({"event":"upload","oid":oid,"path":file.path()}).to_string(),
+            )
+            .await
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert!(result.get("error").is_some());
+        assert_eq!(
+            agent.remote_op.read(&oid).await.unwrap().to_bytes(),
+            b"bad!".as_slice()
+        );
+    }
+    #[tokio::test]
+    async fn download() {
+        use sha2::{Digest, Sha256};
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut agent, mut output) = agent_with_buf();
+        agent.root = tempdir.path().join(".git/lfs/tmp");
+        agent.remote_op.write(&oid, "test").await.unwrap();
+        agent
+            .process(&serde_json::json!({"event":"download","oid":oid}).to_string())
+            .await
+            .unwrap();
+        let progress: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert_eq!(progress["event"], "progress");
+        let complete: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert_eq!(complete["event"], "complete");
+        assert!(complete.get("error").is_none());
+        let path = PathBuf::from(complete["path"].as_str().unwrap());
+        assert!(path.starts_with(tempdir.path().join(".git/lfs/tmp")));
+        assert_eq!(std::fs::read(path).unwrap(), b"test");
+        assert!(!tempdir.path().join(".git/lfs/objects").exists());
+    }
+
+    #[tokio::test]
+    async fn corrupt_download_never_exposes_final_path() {
+        use sha2::{Digest, Sha256};
+        let oid = format!("{:x}", Sha256::digest(b"test"));
+        let tempdir = tempfile::tempdir().unwrap();
+        let (mut agent, mut output) = agent_with_buf();
+        agent.root = tempdir.path().join(".git/lfs/tmp");
+        agent.remote_op.write(&oid, "badd").await.unwrap();
+        agent
+            .process(&serde_json::json!({"event":"download","oid":oid}).to_string())
+            .await
+            .unwrap();
+        let _: serde_json::Value = serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        let complete: serde_json::Value =
+            serde_json::from_str(&output.recv().await.unwrap()).unwrap();
+        assert!(complete.get("error").is_some());
+        assert!(complete.get("path").is_none());
+        assert!(!tempdir.path().join(".git/lfs/objects").exists());
+        assert_eq!(
+            std::fs::read_dir(tempdir.path().join(".git/lfs/tmp"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
     #[tokio::test]
     async fn terminate() {
         let (mut agent, _) = agent_with_buf();

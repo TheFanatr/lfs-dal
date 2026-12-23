@@ -48,15 +48,15 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let remote_op = config::remote_operator()?;
+    let (remote_op, staging_dir) = config::remote_operator()?;
 
     if cli.exit {
-        return Err(anyhow::anyhow!("no error"));
+        return Ok(());
     }
 
     // setup agent
     let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let mut agent = Agent::new(remote_op, tx);
+    let mut agent = Agent::new(remote_op, tx).with_staging_dir(staging_dir);
     tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let mut stdout = io::stdout();
